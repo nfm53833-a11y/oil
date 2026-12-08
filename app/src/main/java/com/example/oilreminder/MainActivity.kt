@@ -2,13 +2,16 @@ package com.example.oilreminder
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PorterDuff
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -46,10 +49,17 @@ class MainActivity : AppCompatActivity() {
     private val notifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    // خطوات إذونات التتبع: (موقع + نشاط + إشعارات) ثم (الموقع طول الوقت)
+    private val basicPerms =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { afterBasic() }
+    private val bgPerm =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { finishEnable() }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Scheduler.ensureChannel(this)
+        Tracker.ensureChannels(this)
 
         // يحمّل صفحة التطبيق من فولدر assets على عنوان https داخلي
         // علشان التخزين المحلي (localStorage) يفضل ثابت ومايضيعش.
@@ -95,6 +105,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // كل ما التطبيق يفتح: يسحب الكيلومترات اللي اتسجلت في الخلفية
+        if (::web.isInitialized) {
+            web.evaluateJavascript("window.onResume && window.onResume()", null)
+        }
     }
 
     private fun dp(v: Int) =
@@ -152,7 +170,48 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    // ---------- إذونات التتبع التلقائي ----------
+    private fun startEnableFlow() {
+        val need = ArrayList<String>()
+        need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 29) need.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = need.filter { !Tracker.hasPerm(this, it) }
+        if (missing.isEmpty()) afterBasic() else basicPerms.launch(missing.toTypedArray())
+    }
+
+    private fun afterBasic() {
+        if (!Tracker.hasPerm(this, Manifest.permission.ACCESS_FINE_LOCATION)) {
+            notifyTrackingChanged()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 29 &&
+            !Tracker.hasPerm(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        ) {
+            bgPerm.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        } else {
+            finishEnable()
+        }
+    }
+
+    private fun finishEnable() {
+        val ok = Tracker.hasPerm(this, Manifest.permission.ACCESS_FINE_LOCATION) &&
+            (Build.VERSION.SDK_INT < 29 ||
+                Tracker.hasPerm(this, Manifest.permission.ACTIVITY_RECOGNITION))
+        if (ok) {
+            TripStore.setEnabled(this, true)
+            Tracker.register(this)
+        }
+        notifyTrackingChanged()
+    }
+
+    private fun notifyTrackingChanged() {
+        web.evaluateJavascript("window.onTrackingChanged && window.onTrackingChanged()", null)
+    }
+
     inner class Bridge {
+        // ----- التنبيهات بالتاريخ -----
         @JavascriptInterface
         fun askNotificationPermission() {
             runOnUiThread {
@@ -174,6 +233,53 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun notifyNow(id: Int, title: String, body: String) {
             Scheduler.show(applicationContext, id, title, body)
+        }
+
+        // ----- التتبع التلقائي -----
+        @JavascriptInterface
+        fun setVehicles(json: String) {
+            TripStore.setVehicles(applicationContext, json)
+        }
+
+        @JavascriptInterface
+        fun takeAdds(): String = TripStore.takeAdds(applicationContext)
+
+        @JavascriptInterface
+        fun getPending(): String = TripStore.pendingJson(applicationContext)
+
+        @JavascriptInterface
+        fun resolvePending(id: String, vid: String) {
+            TripStore.resolvePending(applicationContext, id, vid)
+        }
+
+        @JavascriptInterface
+        fun trackingStatus(): String = Tracker.status(applicationContext)
+
+        @JavascriptInterface
+        fun enableTracking() {
+            runOnUiThread { startEnableFlow() }
+        }
+
+        @JavascriptInterface
+        fun disableTracking() {
+            TripStore.setEnabled(applicationContext, false)
+            Tracker.unregister(applicationContext)
+            if (TripStore.tripActive(applicationContext)) {
+                applicationContext.stopService(Intent(applicationContext, TripService::class.java))
+                TripStore.clearTrip(applicationContext)
+            }
+        }
+
+        @JavascriptInterface
+        fun openAppSettings() {
+            runOnUiThread {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }
         }
     }
 }

@@ -31,6 +31,8 @@ input,select{width:100%;padding:10px;border:1px solid #333;border-radius:10px;fo
 input:focus,select:focus{outline:2px solid var(--gold);border-color:var(--gold)}
 .fab{position:fixed;bottom:18px;left:18px;width:56px;height:56px;border-radius:50%;font-size:30px;padding:0;box-shadow:0 3px 14px #ffb80055}
 .empty{text-align:center;color:var(--mut);padding:40px 10px;line-height:1.9}
+.note{border-color:var(--gold)}
+.warnbox{color:#ffb800;font-size:14px;line-height:1.7;margin-top:6px}
 dialog{border:1px solid var(--gold);border-radius:16px;padding:16px;width:min(92vw,420px);color:var(--ink);background:var(--card)}
 dialog::backdrop{background:#000a}
 </style>
@@ -38,6 +40,7 @@ dialog::backdrop{background:#000a}
 <body>
 <header>🛢️ تذكير تغيير الزيت</header>
 <main>
+  <div id="extras"></div>
   <div id="list"></div>
 </main>
 <button class="fab" onclick="openForm()">+</button>
@@ -99,7 +102,8 @@ let vehicles = [];
 try { vehicles = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) {}
 let editingId = null;
 
-function save(){ try { localStorage.setItem(KEY, JSON.stringify(vehicles)); } catch (e) {} }
+function save(){ try { localStorage.setItem(KEY, JSON.stringify(vehicles)); } catch (e) {} pushVehicles(); }
+function fmt(n){ return Number(n).toLocaleString('ar-EG', {maximumFractionDigits: 1}); }
 function pad(n){ return String(n).padStart(2, '0'); }
 function todayStr(){ const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
 function addMonths(dateStr, m){ const d = new Date(dateStr + 'T09:00:00'); d.setMonth(d.getMonth() + m); return d; }
@@ -116,7 +120,8 @@ function status(v){
   return {kmLeft, daysLeft, dueDate, level, used};
 }
 
-function render(){
+function render(){ renderList(); renderExtras(); }
+function renderList(){
   const el = $('list');
   if (!vehicles.length){
     el.innerHTML = '<div class="empty">مفيش مركبات لسه.<br>دوس على + علشان تضيف عربيتك أو الاسكوتر</div>';
@@ -130,8 +135,8 @@ function render(){
       <div class="row"><div class="name">${v.type === 'car' ? '🚗' : '🛵'} ${esc(v.name)}</div><span class="badge ${s.level}">${label}</span></div>
       <div class="bar"><i style="width:${s.used * 100}%;background:${color}"></i></div>
       <div class="mut">
-        العداد الحالي: <b>${v.curKm.toLocaleString('ar-EG')}</b> كم<br>
-        المتبقي: <b>${s.kmLeft > 0 ? s.kmLeft.toLocaleString('ar-EG') + ' كم' : 'تعدّيت الموعد بـ ' + Math.abs(s.kmLeft).toLocaleString('ar-EG') + ' كم'}</b><br>
+        العداد الحالي: <b>${fmt(v.curKm)}</b> كم<br>
+        المتبقي: <b>${s.kmLeft > 0 ? fmt(s.kmLeft) + ' كم' : 'تعدّيت الموعد بـ ' + fmt(Math.abs(s.kmLeft)) + ' كم'}</b><br>
         الموعد بالتاريخ: <b>${s.dueDate.toLocaleDateString('ar-EG')}</b> (${s.daysLeft > 0 ? 'بعد ' + s.daysLeft + ' يوم' : 'فات'})
       </div>
       <div class="actions">
@@ -273,12 +278,79 @@ function checkNow(){
     if (last === today) continue;
     const msg = s.level === 'bad'
       ? `${v.name}: وقت تغيير الزيت جه!`
-      : `${v.name}: قرّب ميعاد تغيير الزيت (باقي ${Math.max(0, s.kmLeft)} كم)`;
+      : `${v.name}: قرّب ميعاد تغيير الزيت (باقي ${fmt(Math.max(0, s.kmLeft))} كم)`;
     notify(nid(v.id, 3), '🛢️ تغيير الزيت', msg);
     try { localStorage.setItem(key, today); } catch (e) {}
   }
 }
 
+/* ---------- التتبع التلقائي (بيشتغل بس جوه التطبيق) ---------- */
+function pushVehicles(){
+  if (!AB || !AB.setVehicles) return;
+  try {
+    AB.setVehicles(JSON.stringify(vehicles.map(v => ({id: v.id, type: v.type, name: v.name, curKm: v.curKm, lastKm: v.lastKm, intKm: v.intKm}))));
+  } catch (e) {}
+}
+// ياخد الكيلومترات اللي اتسجلت في الخلفية ويضيفها لعداد كل مركبة
+function syncFromNative(){
+  if (!AB || !AB.takeAdds) return;
+  try {
+    const adds = JSON.parse(AB.takeAdds());
+    let changed = false;
+    for (const a of adds){
+      const v = vehicles.find(x => x.id === String(a.vid));
+      if (v){ v.curKm = Math.round((v.curKm + a.km) * 10) / 10; changed = true; }
+    }
+    if (changed){ save(); render(); checkNow(); scheduleAll(); }
+  } catch (e) {}
+  pushVehicles();
+}
+function resolveTrip(id, vid){
+  if (AB && AB.resolvePending) AB.resolvePending(id, vid);
+  syncFromNative(); render();
+}
+function trkOn(){ if (AB && AB.enableTracking) AB.enableTracking(); }
+function trkOff(){ if (AB && AB.disableTracking) AB.disableTracking(); renderExtras(); }
+function trkSettings(){ if (AB && AB.openAppSettings) AB.openAppSettings(); }
+
+function renderExtras(){
+  const el = $('extras');
+  if (!AB || !AB.trackingStatus){ el.innerHTML = ''; return; }
+  let html = '';
+
+  // رحلات اتسجلت ومحدش صنّفها
+  let pend = [];
+  try { pend = JSON.parse(AB.getPending()); } catch (e) {}
+  for (const t of pend){
+    const btns = vehicles.map(v => `<button onclick="resolveTrip('${t.id}','${v.id}')">${v.type === 'car' ? '🚗' : '🛵'} ${esc(v.name)}</button>`).join('');
+    html += `<div class="card note">
+      <div class="name">🚦 رحلة محتاجة تصنيف: ${fmt(t.km)} كم</div>
+      <div class="mut">${new Date(t.ts).toLocaleString('ar-EG')}<br>دي رحلة مين؟</div>
+      <div class="actions">${btns}<button class="sec" onclick="resolveTrip('${t.id}','')">مش أنا</button></div>
+    </div>`;
+  }
+
+  // حالة التتبع
+  const st = AB.trackingStatus();
+  if (st === 'on'){
+    html += `<div class="card"><div class="row"><div class="name">📍 التتبع التلقائي</div><span class="badge ok">شغال</span></div>
+      <div class="mut">لما تركب مركبة هيسألك في إشعار: مين بيسوق؟ وبعدها بيحسب الكيلومترات لوحده.</div>
+      <div class="actions"><button class="sec" onclick="trkOff()">إيقاف التتبع</button></div></div>`;
+  } else if (st === 'perm'){
+    html += `<div class="card note"><div class="row"><div class="name">📍 التتبع التلقائي</div><span class="badge warn">ناقص إذن</span></div>
+      <div class="warnbox">علشان يشتغل والتطبيق مقفول لازم: الموقع ← «السماح طول الوقت»، والنشاط البدني ← «السماح».</div>
+      <div class="actions"><button onclick="trkSettings()">فتح إعدادات التطبيق</button><button class="sec" onclick="trkOff()">إيقاف</button></div></div>`;
+  } else {
+    html += `<div class="card"><div class="row"><div class="name">📍 التتبع التلقائي</div><span class="badge bad">متوقف</span></div>
+      <div class="mut">يحسب الكيلومترات لوحده من GPS لما تسوق، وإنت بتحدد مين بيسوق من إشعار.</div>
+      <div class="actions"><button onclick="trkOn()">تفعيل التتبع</button></div></div>`;
+  }
+  el.innerHTML = html;
+}
+window.onResume = () => { syncFromNative(); renderExtras(); };
+window.onTrackingChanged = () => renderExtras();
+
+syncFromNative();
 render();
 ensurePerm();
 scheduleAll();
